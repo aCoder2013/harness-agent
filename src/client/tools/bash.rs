@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
-use crate::client::tool::{Tool, ToolError};
+use crate::client::tool::{Tool, ToolError, ToolInvocation, ToolMetadata, ToolOutput};
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -26,8 +26,20 @@ const ALLOWED_COMMANDS: &[&str] = &[
 
 /// git 只读子命令
 const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
-    "status", "log", "diff", "show", "branch", "remote", "rev-parse", "describe", "tag", "stash",
-    "blame", "shortlog", "reflog", "grep",
+    "status",
+    "log",
+    "diff",
+    "show",
+    "branch",
+    "remote",
+    "rev-parse",
+    "describe",
+    "tag",
+    "stash",
+    "blame",
+    "shortlog",
+    "reflog",
+    "grep",
 ];
 
 /// cargo 只读/分析类子命令
@@ -44,14 +56,18 @@ impl BashTool {
     fn validate_and_run(&self, command: &str) -> Result<String, ToolError> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
-            return Err(ToolError::InvalidArguments("command must not be empty".into()));
+            return Err(ToolError::InvalidArguments(
+                "command must not be empty".into(),
+            ));
         }
 
         Self::reject_shell_operators(trimmed)?;
         let parts = shell_words::split(trimmed)
             .map_err(|e| ToolError::InvalidArguments(format!("invalid command syntax: {e}")))?;
         if parts.is_empty() {
-            return Err(ToolError::InvalidArguments("command must not be empty".into()));
+            return Err(ToolError::InvalidArguments(
+                "command must not be empty".into(),
+            ));
         }
 
         Self::validate_command(&parts)?;
@@ -119,7 +135,10 @@ impl BashTool {
                 "cargo fmt is only allowed with --check".into(),
             ));
         }
-        if parts.iter().any(|a| a == "--fix" || a == "--allow-dirty" || a == "--allow-staged") {
+        if parts
+            .iter()
+            .any(|a| a == "--fix" || a == "--allow-dirty" || a == "--allow-staged")
+        {
             return Err(ToolError::InvalidArguments(
                 "mutating cargo flags are not allowed".into(),
             ));
@@ -144,10 +163,39 @@ impl BashTool {
 
     fn reject_dangerous_args(parts: &[String]) -> Result<(), ToolError> {
         const BLOCKED: &[&str] = &[
-            "rm", "mv", "cp", "chmod", "chown", "curl", "wget", "ssh", "sudo", "kill", "pkill",
-            "touch", "mkdir", "rmdir", "truncate", "dd", "tee", "sh", "bash", "zsh", "eval",
-            "exec", "source", "write", "install", "publish", "push", "commit", "reset", "checkout",
-            "clean", "remove", "uninstall",
+            "rm",
+            "mv",
+            "cp",
+            "chmod",
+            "chown",
+            "curl",
+            "wget",
+            "ssh",
+            "sudo",
+            "kill",
+            "pkill",
+            "touch",
+            "mkdir",
+            "rmdir",
+            "truncate",
+            "dd",
+            "tee",
+            "sh",
+            "bash",
+            "zsh",
+            "eval",
+            "exec",
+            "source",
+            "write",
+            "install",
+            "publish",
+            "push",
+            "commit",
+            "reset",
+            "checkout",
+            "clean",
+            "remove",
+            "uninstall",
         ];
         for arg in parts.iter().skip(1) {
             if BLOCKED.iter().any(|b| arg == *b || arg.ends_with(b)) {
@@ -221,34 +269,29 @@ fn truncate_output(text: &str) -> String {
 }
 
 impl Tool for BashTool {
-    fn name(&self) -> &str {
-        "bash"
+    fn metadata(&self) -> ToolMetadata {
+        ToolMetadata::new(
+            "bash",
+            "Run a single read-only shell command in the workspace. \
+             Supports ls, cat, grep, rg, find, git (read-only), cargo check/metadata/tree/doc/fmt --check/clippy, etc. \
+             Mutating or dangerous commands (rm, mv, curl, git commit, etc.) are blocked.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "A single read-only command, e.g. \"ls -la src\", \"git status\", \"cargo check\""
+                    }
+                },
+                "required": ["command"]
+            }),
+        )
     }
 
-    fn description(&self) -> &str {
-        "Run a single read-only shell command in the workspace. \
-         Supports ls, cat, grep, rg, find, git (read-only), cargo check/metadata/tree/doc/fmt --check/clippy, etc. \
-         Mutating or dangerous commands (rm, mv, curl, git commit, etc.) are blocked."
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "A single read-only command, e.g. \"ls -la src\", \"git status\", \"cargo check\""
-                }
-            },
-            "required": ["command"]
-        })
-    }
-
-    fn execute(&self, arguments: &str) -> Result<String, ToolError> {
-        let args: BashArgs = serde_json::from_str(arguments).map_err(|e| {
-            ToolError::InvalidArguments(format!("invalid JSON arguments: {e}"))
-        })?;
+    fn execute(&self, invocation: ToolInvocation<'_>) -> Result<ToolOutput, ToolError> {
+        let args: BashArgs = invocation.parse_args()?;
         self.validate_and_run(&args.command)
+            .map(ToolOutput::success)
     }
 }
 

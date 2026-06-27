@@ -1,14 +1,14 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
+use crossterm::ExecutableCommand;
 use crossterm::cursor::{MoveDown, MoveToColumn, MoveUp};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::style::Print;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size, Clear, ClearType};
-use crossterm::ExecutableCommand;
+use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size};
 use tokio::sync::mpsc;
 
-use crate::session_stats::{display_width, truncate_display, SessionStats};
+use crate::session_stats::{SessionStats, display_width, truncate_display};
 use crate::slash_commands::{self, CommandDef};
 
 const INPUT_PROMPT: &str = "\x1b[1;38;5;39m>\x1b[0m \x1b[38;5;252m";
@@ -186,9 +186,7 @@ fn read_one_line(
                 disable_raw_mode()?;
 
                 let now = Instant::now();
-                if last_ctrl_c
-                    .is_some_and(|t| now.duration_since(t) < EXIT_WINDOW)
-                {
+                if last_ctrl_c.is_some_and(|t| now.duration_since(t) < EXIT_WINDOW) {
                     *ctrl_c_streak += 1;
                 } else {
                     *ctrl_c_streak = 1;
@@ -222,7 +220,9 @@ fn read_one_line(
                 changed = pop_last_char(&mut buffer);
             }
             KeyCode::Char('\x7f') | KeyCode::Char('\x08')
-                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 changed = pop_last_char(&mut buffer);
             }

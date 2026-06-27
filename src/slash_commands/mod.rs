@@ -73,12 +73,7 @@ mod tests {
     use crate::session_stats::ReasoningEffort;
 
     fn sample_stats() -> SessionStats {
-        SessionStats::new(
-            "deepseek-chat",
-            true,
-            ReasoningEffort::High,
-            Path::new("."),
-        )
+        SessionStats::new("deepseek-chat", true, ReasoningEffort::High, Path::new("."))
     }
 
     #[test]

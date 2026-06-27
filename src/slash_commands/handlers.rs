@@ -103,10 +103,7 @@ fn print_help() {
     println!("\x1b[38;5;245m斜杠命令:\x1b[0m");
     for cmd in REGISTRY {
         let note = if cmd.kind == CommandKind::Quit {
-            format!(
-                "（也可用 {}）",
-                PLAIN_QUIT_TOKENS.join(" / ")
-            )
+            format!("（也可用 {}）", PLAIN_QUIT_TOKENS.join(" / "))
         } else {
             String::new()
         };
@@ -133,7 +130,10 @@ fn print_models(models: &[ModelInfo], current: &str, stats: &SessionStats) {
     );
     for m in models {
         let mark = if m.id == current { " ← 当前" } else { "" };
-        println!("  \x1b[38;5;252m{}\x1b[0m \x1b[2m({}){mark}\x1b[0m", m.id, m.owned_by);
+        println!(
+            "  \x1b[38;5;252m{}\x1b[0m \x1b[2m({}){mark}\x1b[0m",
+            m.id, m.owned_by
+        );
     }
     println!("\x1b[2m切换: /model <id>  ·  思考: /thinking on|off|high|max\x1b[0m");
 }

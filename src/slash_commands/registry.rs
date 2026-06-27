@@ -1,4 +1,4 @@
-/// 斜杠命令注册表 — 元数据、补全、退出识别的唯一来源
+//! 斜杠命令注册表 — 元数据、补全、退出识别的唯一来源
 
 /// 命令种类（用于分发，避免字符串匹配漂移）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,9 +86,9 @@ pub fn is_quit_input(input: &str) -> bool {
 }
 
 pub fn lookup(token: &str) -> Option<&'static CommandDef> {
-    REGISTRY.iter().find(|cmd| {
-        cmd.name == token || cmd.aliases.iter().any(|alias| *alias == token)
-    })
+    REGISTRY
+        .iter()
+        .find(|cmd| cmd.name == token || cmd.aliases.contains(&token))
 }
 
 pub fn match_by_prefix(input: &str) -> Vec<&'static CommandDef> {
@@ -206,14 +206,8 @@ mod tests {
 
     #[test]
     fn complete_thinking_args() {
-        assert_eq!(
-            complete("/thinking hi").as_deref(),
-            Some("/thinking high")
-        );
-        assert_eq!(
-            complete("/thinking of").as_deref(),
-            Some("/thinking off")
-        );
+        assert_eq!(complete("/thinking hi").as_deref(), Some("/thinking high"));
+        assert_eq!(complete("/thinking of").as_deref(), Some("/thinking off"));
         assert_eq!(complete("/thinking o"), None);
     }
 }

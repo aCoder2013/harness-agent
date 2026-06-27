@@ -4,17 +4,19 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::file_hash::content_hash;
-use crate::client::tool::{Tool, ToolError};
+use crate::client::tool::{
+    Tool, ToolError, ToolInvocation, ToolMetadata, ToolOutput, WorkspaceGuard,
+};
 
 const DEFAULT_MAX_RETRIES: usize = 3;
 const RETRY_DELAY_MS: u64 = 50;
 
 /// 带乐观锁与自动重试的文件编辑工具
 pub struct EditTool {
-    workspace: PathBuf,
+    guard: WorkspaceGuard,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,7 +45,7 @@ struct EditArgs {
     operation: EditOperation,
 }
 
-fn required_str<'a>(v: &'a Value, field: &str) -> Result<String, ToolError> {
+fn required_str(v: &Value, field: &str) -> Result<String, ToolError> {
     v.get(field)
         .and_then(|x| x.as_str())
         .map(str::trim)
@@ -57,9 +59,8 @@ fn required_str<'a>(v: &'a Value, field: &str) -> Result<String, ToolError> {
 }
 
 fn parse_edit_args(arguments: &str) -> Result<EditArgs, ToolError> {
-    let v: Value = serde_json::from_str(arguments).map_err(|e| {
-        ToolError::InvalidArguments(format!("invalid JSON: {e}"))
-    })?;
+    let v: Value = serde_json::from_str(arguments)
+        .map_err(|e| ToolError::InvalidArguments(format!("invalid JSON: {e}")))?;
 
     let path = required_str(&v, "path")?;
     let mode = required_str(&v, "mode")?;
@@ -74,9 +75,12 @@ fn parse_edit_args(arguments: &str) -> Result<EditArgs, ToolError> {
 
     let operation = match mode.as_str() {
         "replace_lines" => {
-            let start_line = v.get("start_line").and_then(|x| x.as_u64()).ok_or_else(|| {
-                ToolError::InvalidArguments("replace_lines requires start_line".into())
-            })? as usize;
+            let start_line = v
+                .get("start_line")
+                .and_then(|x| x.as_u64())
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments("replace_lines requires start_line".into())
+                })? as usize;
             let end_line = v.get("end_line").and_then(|x| x.as_u64()).ok_or_else(|| {
                 ToolError::InvalidArguments("replace_lines requires end_line".into())
             })? as usize;
@@ -117,62 +121,14 @@ fn parse_edit_args(arguments: &str) -> Result<EditArgs, ToolError> {
 
 impl EditTool {
     pub fn new(workspace: PathBuf) -> Self {
-        Self { workspace }
-    }
-
-    fn resolve_path(&self, path: &str) -> Result<PathBuf, ToolError> {
-        let candidate = if Path::new(path).is_absolute() {
-            PathBuf::from(path)
-        } else {
-            self.workspace.join(path)
-        };
-
-        let workspace = self.workspace.canonicalize().map_err(|e| {
-            ToolError::Execution(format!("invalid workspace: {e}"))
-        })?;
-
-        if candidate.exists() {
-            let canonical = candidate.canonicalize().map_err(|e| {
-                ToolError::Execution(format!("invalid path {}: {e}", candidate.display()))
-            })?;
-            if !canonical.starts_with(&workspace) {
-                return Err(ToolError::InvalidArguments(format!(
-                    "path {} is outside workspace {}",
-                    canonical.display(),
-                    workspace.display()
-                )));
-            }
-            return Ok(canonical);
+        Self {
+            guard: WorkspaceGuard::new(workspace),
         }
-
-        let parent = candidate
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&self.workspace);
-        let parent = if parent.is_absolute() {
-            parent.to_path_buf()
-        } else {
-            self.workspace.join(parent)
-        };
-        if parent.exists() {
-            let parent = parent.canonicalize().map_err(|e| {
-                ToolError::Execution(format!("invalid parent path: {e}"))
-            })?;
-            if !parent.starts_with(&workspace) {
-                return Err(ToolError::InvalidArguments(format!(
-                    "path {} is outside workspace",
-                    candidate.display()
-                )));
-            }
-        }
-
-        Ok(candidate)
     }
 
     fn read_content(path: &Path) -> Result<String, ToolError> {
-        fs::read_to_string(path).map_err(|e| {
-            ToolError::Execution(format!("failed to read {}: {e}", path.display()))
-        })
+        fs::read_to_string(path)
+            .map_err(|e| ToolError::Execution(format!("failed to read {}: {e}", path.display())))
     }
 
     fn write_atomic(path: &Path, content: &str) -> Result<(), ToolError> {
@@ -182,16 +138,19 @@ impl EditTool {
             })?;
         }
         let tmp = path.with_extension("agent-edit.tmp");
-        fs::write(&tmp, content).map_err(|e| {
-            ToolError::Execution(format!("failed to write {}: {e}", tmp.display()))
-        })?;
+        fs::write(&tmp, content)
+            .map_err(|e| ToolError::Execution(format!("failed to write {}: {e}", tmp.display())))?;
         fs::rename(&tmp, path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             ToolError::Execution(format!("failed to rename to {}: {e}", path.display()))
         })
     }
 
-    fn extract_lines(content: &str, start_line: usize, end_line: usize) -> Result<String, ToolError> {
+    fn extract_lines(
+        content: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> Result<String, ToolError> {
         if start_line == 0 {
             return Err(ToolError::InvalidArguments(
                 "start_line must be >= 1".into(),
@@ -270,7 +229,9 @@ impl EditTool {
         replace_all: bool,
     ) -> Result<String, ToolError> {
         if old_string.is_empty() {
-            return Err(ToolError::InvalidArguments("old_string must not be empty".into()));
+            return Err(ToolError::InvalidArguments(
+                "old_string must not be empty".into(),
+            ));
         }
 
         let count = content.match_indices(old_string).count();
@@ -278,9 +239,10 @@ impl EditTool {
             if content.contains(new_string) {
                 return Ok(content.to_string());
             }
-            return Err(ToolError::Execution(format!(
+            return Err(ToolError::Execution(
                 "old_string not found in file; file may have changed — re-read with `read` and retry"
-            )));
+                    .to_string(),
+            ));
         }
         if !replace_all && count > 1 {
             return Err(ToolError::Execution(format!(
@@ -339,18 +301,19 @@ impl EditTool {
             };
             let current_hash = content_hash(&content);
 
-            if let Some(expected) = &args.expected_hash {
-                if current_hash != *expected && attempt == 0 {
-                    // 哈希不一致：若锚点内容仍匹配则继续，否则进入重试
-                    if !Self::anchor_still_valid(&content, &args.operation) {
-                        if max_retries == 1 {
-                            return Err(ToolError::Execution(format!(
-                                "conflict: expected_hash mismatch (expected {expected}, current {current_hash}). \
-                                 Anchor content also changed. Re-read file and retry."
-                            )));
-                        }
-                        continue;
+            if let Some(expected) = &args.expected_hash
+                && current_hash != *expected
+                && attempt == 0
+            {
+                // 哈希不一致：若锚点内容仍匹配则继续，否则进入重试
+                if !Self::anchor_still_valid(&content, &args.operation) {
+                    if max_retries == 1 {
+                        return Err(ToolError::Execution(format!(
+                            "conflict: expected_hash mismatch (expected {expected}, current {current_hash}). \
+                             Anchor content also changed. Re-read file and retry."
+                        )));
                     }
+                    continue;
                 }
             }
 
@@ -394,66 +357,64 @@ impl EditTool {
                 .map(|current| current == *old)
                 .unwrap_or(false),
             EditOperation::ReplaceLines { .. } => false,
-            EditOperation::SearchReplace { old_string, .. } => content.contains(old_string.as_str()),
+            EditOperation::SearchReplace { old_string, .. } => {
+                content.contains(old_string.as_str())
+            }
         }
     }
 }
 
 impl Tool for EditTool {
-    fn name(&self) -> &str {
-        "edit"
+    fn metadata(&self) -> ToolMetadata {
+        ToolMetadata::new(
+            "edit",
+            "Edit a file with optimistic concurrency control. \
+             REQUIRED on every call: path, mode, expected_hash (from read). \
+             For replace_lines also provide start_line, end_line, old_content, new_content. \
+             Never omit path, even when editing the same file again.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "REQUIRED. File path relative to workspace root, e.g. src/main.rs"
+                    },
+                    "expected_hash": {
+                        "type": "string",
+                        "description": "content_hash from the latest read tool output"
+                    },
+                    "max_retries": {
+                        "type": "integer",
+                        "description": "Max re-read/retry attempts on conflict (default 3)"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["replace_lines", "search_replace"],
+                        "description": "replace_lines: replace a line range; search_replace: replace exact string"
+                    },
+                    "start_line": { "type": "integer", "description": "replace_lines: first line (1-based)" },
+                    "end_line": { "type": "integer", "description": "replace_lines: last line (1-based, inclusive)" },
+                    "old_content": {
+                        "type": "string",
+                        "description": "replace_lines: exact text at start_line..end_line before edit (from read)"
+                    },
+                    "new_content": { "type": "string", "description": "replace_lines: replacement text" },
+                    "old_string": { "type": "string", "description": "search_replace: text to find" },
+                    "new_string": { "type": "string", "description": "search_replace: replacement text" },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "search_replace: replace all occurrences (default false)"
+                    }
+                },
+                "required": ["path", "mode", "expected_hash"]
+            }),
+        )
     }
 
-    fn description(&self) -> &str {
-        "Edit a file with optimistic concurrency control. \
-         REQUIRED on every call: path, mode, expected_hash (from read). \
-         For replace_lines also provide start_line, end_line, old_content, new_content. \
-         Never omit path, even when editing the same file again."
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "REQUIRED. File path relative to workspace root, e.g. src/main.rs"
-                },
-                "expected_hash": {
-                    "type": "string",
-                    "description": "content_hash from the latest read tool output"
-                },
-                "max_retries": {
-                    "type": "integer",
-                    "description": "Max re-read/retry attempts on conflict (default 3)"
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": ["replace_lines", "search_replace"],
-                    "description": "replace_lines: replace a line range; search_replace: replace exact string"
-                },
-                "start_line": { "type": "integer", "description": "replace_lines: first line (1-based)" },
-                "end_line": { "type": "integer", "description": "replace_lines: last line (1-based, inclusive)" },
-                "old_content": {
-                    "type": "string",
-                    "description": "replace_lines: exact text at start_line..end_line before edit (from read)"
-                },
-                "new_content": { "type": "string", "description": "replace_lines: replacement text" },
-                "old_string": { "type": "string", "description": "search_replace: text to find" },
-                "new_string": { "type": "string", "description": "search_replace: replacement text" },
-                "replace_all": {
-                    "type": "boolean",
-                    "description": "search_replace: replace all occurrences (default false)"
-                }
-            },
-            "required": ["path", "mode", "expected_hash"]
-        })
-    }
-
-    fn execute(&self, arguments: &str) -> Result<String, ToolError> {
-        let args = parse_edit_args(arguments)?;
-        let path = self.resolve_path(&args.path)?;
-        self.edit_with_retry(&path, &args)
+    fn execute(&self, invocation: ToolInvocation<'_>) -> Result<ToolOutput, ToolError> {
+        let args = parse_edit_args(invocation.arguments)?;
+        let path = self.guard.resolve_for_write(&args.path)?;
+        self.edit_with_retry(&path, &args).map(ToolOutput::success)
     }
 }
 
@@ -469,7 +430,7 @@ mod tests {
         let mut f = fs::File::create(&path).unwrap();
         for (i, line) in lines.iter().enumerate() {
             if i > 0 {
-                write!(f, "\n").unwrap();
+                writeln!(f).unwrap();
             }
             write!(f, "{line}").unwrap();
         }
@@ -485,9 +446,9 @@ mod tests {
     fn missing_path_gives_clear_error() {
         let tool = EditTool::new(std::env::temp_dir());
         let err = tool
-            .execute(
-                r#"{"mode":"replace_lines","start_line":1,"end_line":1,"new_content":"x"}"#,
-            )
+            .execute(ToolInvocation {
+                arguments: r#"{"mode":"replace_lines","start_line":1,"end_line":1,"new_content":"x"}"#,
+            })
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("path"), "expected path in error: {msg}");
@@ -510,7 +471,10 @@ mod tests {
             }}"#,
             path.file_name().unwrap().to_string_lossy()
         );
-        let result = tool.execute(&args).unwrap();
+        let result = tool
+            .execute(ToolInvocation { arguments: &args })
+            .unwrap()
+            .content;
         assert!(result.contains("success"));
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("alpha"));
@@ -535,7 +499,7 @@ mod tests {
             }}"#,
             path.file_name().unwrap().to_string_lossy()
         );
-        assert!(tool.execute(&args).is_err());
+        assert!(tool.execute(ToolInvocation { arguments: &args }).is_err());
     }
 
     #[test]
@@ -555,7 +519,7 @@ mod tests {
             }}"#,
             path.file_name().unwrap().to_string_lossy()
         );
-        tool.execute(&args).unwrap();
+        tool.execute(ToolInvocation { arguments: &args }).unwrap();
         let updated = fs::read_to_string(&path).unwrap();
         assert_eq!(updated.matches("println!").count(), 2);
     }
@@ -576,7 +540,10 @@ mod tests {
             }}"#,
             path.file_name().unwrap().to_string_lossy()
         );
-        let result = tool.execute(&args).unwrap();
+        let result = tool
+            .execute(ToolInvocation { arguments: &args })
+            .unwrap()
+            .content;
         assert!(result.contains("success"));
         assert!(fs::read_to_string(&path).unwrap().contains("TARGET"));
     }

@@ -3,25 +3,6 @@
 version = 4
 
 [[package]]
-name = "agent-demo-01"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "clap",
- "crossterm",
- "encoding_rs",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "shell-words",
- "tokio",
- "unicode-width",
- "uuid",
-]
-
-[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -436,6 +417,25 @@ dependencies = [
  "r-efi",
  "wasip2",
  "wasip3",
+]
+
+[[package]]
+name = "harness-agent"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "crossterm",
+ "encoding_rs",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shell-words",
+ "tokio",
+ "unicode-width",
+ "uuid",
 ]
 
 [[package]]

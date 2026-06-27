@@ -194,10 +194,7 @@ pub fn truncate_display(text: &str, max_width: usize) -> String {
 
 /// 粗略估算：混合文本约 4 字符 / token
 pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> u32 {
-    let chars: usize = messages
-        .iter()
-        .map(message_char_count)
-        .sum();
+    let chars: usize = messages.iter().map(message_char_count).sum();
     (chars / 4).max(1) as u32
 }
 
@@ -218,16 +215,6 @@ fn message_char_count(msg: &ChatMessage) -> usize {
         n += id.len();
     }
     n
-}
-
-pub fn fmt_tokens_u64(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
 }
 
 #[cfg(test)]

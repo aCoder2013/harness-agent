@@ -7,7 +7,7 @@ use crate::client::AgentEvent;
 use crate::session_stats::truncate_display;
 
 thread_local! {
-    static UI: RefCell<Option<TerminalSession>> = RefCell::new(None);
+    static UI: RefCell<Option<TerminalSession>> = const { RefCell::new(None) };
 }
 
 // 极简调色板，避免视觉过载
@@ -78,8 +78,13 @@ impl TerminalSession {
     fn on_event(&mut self, event: &AgentEvent) {
         match event {
             // 静音：纯控制信号，没有可读价值
-            AgentEvent::Round(_) | AgentEvent::TokensUpdated(_) | AgentEvent::Decision(_) => {}
-            AgentEvent::ReasoningDelta(text) | AgentEvent::Reasoning(text) => {
+            AgentEvent::Round(round) => {
+                let _ = round;
+            }
+            AgentEvent::TokensUpdated(tokens) => {
+                let _ = tokens;
+            }
+            AgentEvent::ReasoningDelta(text) => {
                 if !self.show_thinking || text.is_empty() {
                     return;
                 }
@@ -245,7 +250,10 @@ fn tool_summary(name: &str, arguments: &str) -> String {
     // 主参数：read/edit → path；bash → command；其它回退到第一个字符串字段
     let primary = match name {
         "read" | "edit" => obj.get("path").and_then(|v| v.as_str()).map(String::from),
-        "bash" => obj.get("command").and_then(|v| v.as_str()).map(String::from),
+        "bash" => obj
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(String::from),
         _ => None,
     };
     if let Some(p) = primary {
@@ -288,10 +296,7 @@ fn print_tool_arg_field(key: &str, val: &Value) {
                 println!("      {DIM}{line}{RESET}");
             }
             if lines.len() > MAX_MULTILINE {
-                println!(
-                    "      {DIM}… +{} 行{RESET}",
-                    lines.len() - MAX_MULTILINE
-                );
+                println!("      {DIM}… +{} 行{RESET}", lines.len() - MAX_MULTILINE);
             }
         }
         Value::String(s) => {

@@ -6,9 +6,6 @@ pub enum AgentEvent {
     ReasoningDelta(String),
     /// 流式增量：回答/决策文字片段
     ContentDelta(String),
-    Reasoning(String),
-    /// 模型在调用工具前的说明性文字
-    Decision(String),
     ToolInvoke {
         name: String,
         arguments: String,

@@ -5,10 +5,11 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use reqwest::Error;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use super::events::AgentEvent;
-use super::stream::{parse_sse_data, AssistantStreamBuilder, StreamChunk};
+use super::stream::{AssistantStreamBuilder, StreamChunk, parse_sse_data};
 use super::tool::{ToolError, ToolRegistry};
 
 use crate::session_log::SessionLogger;
@@ -16,8 +17,8 @@ use crate::session_stats::{ReasoningEffort, SessionStats};
 
 /// 接入 deepseek 接口
 pub struct DeepSeek {
-    pub api_key: String,
-    pub base_url: String,
+    api_key: String,
+    base_url: String,
     model: String,
     client: reqwest::Client,
 }
@@ -38,11 +39,13 @@ struct ModelsListResponse {
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
 
 /// 系统提示词
+#[cfg(test)]
 pub struct SystemPrompt {
     pub role: String,
     pub content: String,
 }
 
+#[cfg(test)]
 impl SystemPrompt {
     pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
@@ -53,11 +56,13 @@ impl SystemPrompt {
 }
 
 /// 用户提示词
+#[cfg(test)]
 pub struct UserPrompt {
     pub role: String,
     pub content: String,
 }
 
+#[cfg(test)]
 impl UserPrompt {
     pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
@@ -155,12 +160,99 @@ pub struct AssistantMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
 }
 
+pub struct ChatToolOptions<'a> {
+    pub thinking: bool,
+    pub reasoning_effort: ReasoningEffort,
+    pub session_log: Option<&'a SessionLogger>,
+    pub stats: &'a mut SessionStats,
+    pub cancel: &'a AtomicBool,
+    pub on_event: Option<&'a dyn Fn(AgentEvent)>,
+}
+
+enum LoopSubmit {
+    Completion,
+    ToolCall(ToolCall),
+}
+
+enum LoopReceive {
+    Assistant {
+        message: AssistantMessage,
+        usage: Option<TokenUsage>,
+    },
+    ToolResult {
+        call: ToolCall,
+        output: String,
+    },
+}
+
+struct AgentLoop<'a> {
+    client: &'a DeepSeek,
+    tools: &'a ToolRegistry,
+    messages: &'a mut Vec<ChatMessage>,
+    thinking: bool,
+    reasoning_effort: ReasoningEffort,
+    cancel: &'a AtomicBool,
+    on_event: Option<&'a dyn Fn(AgentEvent)>,
+    submit_rx: mpsc::Receiver<LoopSubmit>,
+    receive_tx: mpsc::Sender<LoopReceive>,
+}
+
+impl AgentLoop<'_> {
+    async fn run_once(&mut self) -> Result<(), ChatError> {
+        let Some(submit) = self.submit_rx.recv().await else {
+            return Err(ChatError::Api("agent submit queue closed".into()));
+        };
+
+        match submit {
+            LoopSubmit::Completion => {
+                let (message, usage) = self
+                    .client
+                    .chat_completion(
+                        self.messages,
+                        Some(self.tools),
+                        self.thinking,
+                        self.reasoning_effort,
+                        self.cancel,
+                        self.on_event,
+                    )
+                    .await?;
+                self.receive_tx
+                    .send(LoopReceive::Assistant { message, usage })
+                    .await
+                    .map_err(|_| ChatError::Api("agent receive queue closed".into()))?;
+            }
+            LoopSubmit::ToolCall(call) => {
+                let output = match self
+                    .tools
+                    .execute(&call.function.name, &call.function.arguments)
+                {
+                    Ok(output) if output.is_error => {
+                        format!("TOOL ERROR: {}", output.content)
+                    }
+                    Ok(output) => output.content,
+                    Err(e) => {
+                        format!(
+                            "TOOL ERROR: {e}\nFix the arguments and call `{name}` again.",
+                            name = call.function.name
+                        )
+                    }
+                };
+                self.receive_tx
+                    .send(LoopReceive::ToolResult { call, output })
+                    .await
+                    .map_err(|_| ChatError::Api("agent receive queue closed".into()))?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub enum ChatError {
     Http(Error),
     Tool(ToolError),
     Api(String),
-    NoChoices,
     Interrupted,
 }
 
@@ -176,7 +268,6 @@ impl std::fmt::Display for ChatError {
             }
             Self::Tool(e) => write!(f, "{e}"),
             Self::Api(msg) => write!(f, "api error: {msg}"),
-            Self::NoChoices => write!(f, "response has no choices"),
             Self::Interrupted => write!(f, "interrupted"),
         }
     }
@@ -235,13 +326,16 @@ impl DeepSeek {
         let status = response.status();
         let body = response.text().await?;
         if !status.is_success() {
-            return Err(ChatError::Api(format!("list models failed: status {status}: {body}")));
+            return Err(ChatError::Api(format!(
+                "list models failed: status {status}: {body}"
+            )));
         }
         let parsed: ModelsListResponse = serde_json::from_str(&body)
             .map_err(|e| ChatError::Api(format!("invalid models JSON: {e}; body: {body}")))?;
         Ok(parsed.data)
     }
 
+    #[cfg(test)]
     pub async fn send_request(
         &self,
         system_prompt: SystemPrompt,
@@ -272,19 +366,18 @@ impl DeepSeek {
         cancel: &AtomicBool,
         on_event: Option<&dyn Fn(AgentEvent)>,
     ) -> Result<(AssistantMessage, Option<TokenUsage>), ChatError> {
-        let message_values = serde_json::to_value(messages)
-            .map_err(|e| ChatError::Api(e.to_string()))?;
+        let message_values =
+            serde_json::to_value(messages).map_err(|e| ChatError::Api(e.to_string()))?;
         let tool_defs = tools.map(|registry| registry.definitions());
-        self
-            .chat_completion_stream(
-                message_values,
-                tool_defs.as_deref(),
-                thinking,
-                reasoning_effort,
-                cancel,
-                on_event,
-            )
-            .await
+        self.chat_completion_stream(
+            message_values,
+            tool_defs.as_deref(),
+            thinking,
+            reasoning_effort,
+            cancel,
+            on_event,
+        )
+        .await
     }
 
     async fn chat_completion_stream(
@@ -356,17 +449,33 @@ impl DeepSeek {
         &self,
         messages: &mut Vec<ChatMessage>,
         tools: &ToolRegistry,
-        thinking: bool,
-        reasoning_effort: ReasoningEffort,
-        session_log: Option<&SessionLogger>,
-        stats: &mut SessionStats,
-        cancel: &AtomicBool,
-        on_event: Option<&dyn Fn(AgentEvent)>,
+        options: ChatToolOptions<'_>,
     ) -> Result<String, ChatError> {
+        let ChatToolOptions {
+            thinking,
+            reasoning_effort,
+            session_log,
+            stats,
+            cancel,
+            on_event,
+        } = options;
         let emit = |event: AgentEvent| {
             if let Some(handler) = on_event {
                 handler(event);
             }
+        };
+        let (submit_tx, submit_rx) = mpsc::channel(16);
+        let (receive_tx, mut receive_rx) = mpsc::channel(16);
+        let mut agent_loop = AgentLoop {
+            client: self,
+            tools,
+            messages,
+            thinking,
+            reasoning_effort,
+            cancel,
+            on_event,
+            submit_rx,
+            receive_tx,
         };
 
         let mut round = 0usize;
@@ -376,33 +485,40 @@ impl DeepSeek {
             }
 
             round += 1;
+            if round > tools.max_rounds() {
+                return Err(ChatError::Api(format!(
+                    "tool loop exceeded max rounds ({})",
+                    tools.max_rounds()
+                )));
+            }
             emit(AgentEvent::Round(round));
 
-            let (assistant, usage) = self
-                .chat_completion(
-                    messages,
-                    Some(tools),
-                    thinking,
-                    reasoning_effort,
-                    cancel,
-                    on_event,
-                )
-                .await?;
+            submit_tx
+                .send(LoopSubmit::Completion)
+                .await
+                .map_err(|_| ChatError::Api("agent submit queue closed".into()))?;
+            agent_loop.run_once().await?;
+            let Some(LoopReceive::Assistant {
+                message: assistant,
+                usage,
+            }) = receive_rx.recv().await
+            else {
+                return Err(ChatError::Api("agent receive queue closed".into()));
+            };
 
             if let Some(ref usage) = usage {
                 stats.record_usage(usage);
                 emit(AgentEvent::TokensUpdated(usage.prompt_tokens));
             }
 
-            if let Some(ref reasoning) = assistant.reasoning_content {
-                if !reasoning.trim().is_empty() {
-                    if let Some(ref log) = session_log {
-                        let _ = log.reasoning(reasoning);
-                    }
-                }
+            if let Some(ref reasoning) = assistant.reasoning_content
+                && !reasoning.trim().is_empty()
+                && let Some(log) = session_log
+            {
+                let _ = log.reasoning(reasoning);
             }
 
-            if let Some(ref log) = session_log {
+            if let Some(log) = session_log {
                 let _ = log.llm_output(
                     assistant.content.as_deref(),
                     assistant.tool_calls.as_deref(),
@@ -410,7 +526,9 @@ impl DeepSeek {
             }
 
             if let Some(tool_calls) = assistant.tool_calls.clone() {
-                messages.push(ChatMessage::from_assistant(assistant));
+                agent_loop
+                    .messages
+                    .push(ChatMessage::from_assistant(assistant));
                 for tool_call in tool_calls {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(ChatError::Interrupted);
@@ -422,41 +540,39 @@ impl DeepSeek {
                         arguments: tool_call.function.arguments.clone(),
                     });
 
-                    if let Some(ref log) = session_log {
+                    if let Some(log) = session_log {
                         let _ = log.tool_input(
                             &tool_call.function.name,
                             &tool_call.id,
                             &tool_call.function.arguments,
                         );
                     }
-                    let result = match tools.execute(
-                        &tool_call.function.name,
-                        &tool_call.function.arguments,
-                    ) {
-                        Ok(output) => output,
-                        Err(e) => format!(
-                            "TOOL ERROR: {e}\nFix the arguments and call `{name}` again.",
-                            name = tool_call.function.name
-                        ),
+
+                    submit_tx
+                        .send(LoopSubmit::ToolCall(tool_call))
+                        .await
+                        .map_err(|_| ChatError::Api("agent submit queue closed".into()))?;
+                    agent_loop.run_once().await?;
+                    let Some(LoopReceive::ToolResult { call, output }) = receive_rx.recv().await
+                    else {
+                        return Err(ChatError::Api("agent receive queue closed".into()));
                     };
-                    if let Some(ref log) = session_log {
-                        let _ = log.tool_output(
-                            &tool_call.function.name,
-                            &tool_call.id,
-                            &result,
-                        );
+                    if let Some(log) = session_log {
+                        let _ = log.tool_output(&call.function.name, &call.id, &output);
                     }
                     emit(AgentEvent::ToolOutput {
-                        name: tool_call.function.name.clone(),
-                        output: result.clone(),
+                        name: call.function.name.clone(),
+                        output: output.clone(),
                     });
-                    messages.push(ChatMessage::tool(tool_call.id, result));
+                    agent_loop.messages.push(ChatMessage::tool(call.id, output));
                 }
                 continue;
             }
 
             let content = assistant.content.clone().unwrap_or_default();
-            messages.push(ChatMessage::from_assistant(assistant));
+            agent_loop
+                .messages
+                .push(ChatMessage::from_assistant(assistant));
             emit(AgentEvent::FinalResponse(content.clone()));
             return Ok(content);
         }
@@ -478,11 +594,7 @@ impl DeepSeek {
         }
     }
 
-    async fn retry_post(
-        &self,
-        body: &Value,
-        first_err: Error,
-    ) -> Result<reqwest::Response, Error> {
+    async fn retry_post(&self, body: &Value, first_err: Error) -> Result<reqwest::Response, Error> {
         if !(first_err.is_connect() || first_err.is_timeout()) {
             return Err(first_err);
         }
@@ -533,10 +645,10 @@ fn build_chat_body(
         body["stream_options"] = json!({"include_usage": true});
     }
 
-    if let Some(tool_defs) = tools {
-        if !tool_defs.is_empty() {
-            body["tools"] = json!(tool_defs);
-        }
+    if let Some(tool_defs) = tools
+        && !tool_defs.is_empty()
+    {
+        body["tools"] = json!(tool_defs);
     }
 
     body
@@ -550,15 +662,15 @@ fn emit_stream_deltas(chunk: &StreamChunk, on_event: Option<&dyn Fn(AgentEvent)>
         return;
     };
     let delta = &choice.delta;
-    if let Some(text) = &delta.reasoning_content {
-        if !text.is_empty() {
-            handler(AgentEvent::ReasoningDelta(text.clone()));
-        }
+    if let Some(text) = &delta.reasoning_content
+        && !text.is_empty()
+    {
+        handler(AgentEvent::ReasoningDelta(text.clone()));
     }
-    if let Some(text) = &delta.content {
-        if !text.is_empty() {
-            handler(AgentEvent::ContentDelta(text.clone()));
-        }
+    if let Some(text) = &delta.content
+        && !text.is_empty()
+    {
+        handler(AgentEvent::ContentDelta(text.clone()));
     }
 }
 
@@ -580,9 +692,16 @@ fn build_http_client() -> Result<reqwest::Client, Error> {
 }
 
 fn proxy_from_env() -> Option<String> {
-    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok())
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .into_iter()
+    .find_map(|key| std::env::var(key).ok())
 }
 
 fn models_url(chat_completions_url: &str) -> String {

@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::deepseek::{AssistantMessage, ToolCall, TokenUsage};
+use super::deepseek::{AssistantMessage, TokenUsage, ToolCall};
 
 #[derive(Debug, Default)]
 pub struct AssistantStreamBuilder {
@@ -183,10 +183,9 @@ mod tests {
     #[test]
     fn parses_reasoning_delta() {
         let mut builder = AssistantStreamBuilder::default();
-        let chunk: StreamChunk = serde_json::from_str(
-            r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
-        )
-        .unwrap();
+        let chunk: StreamChunk =
+            serde_json::from_str(r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#)
+                .unwrap();
         builder.apply_chunk(&chunk);
         assert_eq!(
             builder.into_message().reasoning_content.as_deref(),

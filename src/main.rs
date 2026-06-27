@@ -7,30 +7,34 @@ mod terminal_ui;
 mod workspace;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
 
 use client::{
-    AgentEvent, BashTool, ChatError, ChatMessage, DeepSeek, EditTool, ReadTool, ToolRegistry,
+    AgentEvent, ChatError, ChatMessage, ChatToolOptions, DeepSeek, ToolRegistry,
+    workspace_tool_registry,
 };
 use repl_input::{InputAction, ReplInput};
-use slash_commands::SlashOutcome;
 use session_log::SessionLogger;
 use session_stats::{ReasoningEffort, SessionStats};
+use slash_commands::SlashOutcome;
 use terminal_ui::TerminalSession;
 
 #[derive(Parser)]
-#[command(name = "agent-demo-01", about = "DeepSeek agent CLI with workspace context")]
+#[command(
+    name = "harness-agent",
+    about = "Workspace coding agent with an extensible async tool harness"
+)]
 struct Cli {
     /// 工作区目录（默认为当前目录）
     #[arg(short, long)]
     dir: Option<PathBuf>,
 
-    /// 会话日志目录（按 sessionId 存储为 .jsonl 文件）
-    #[arg(long, default_value = "logs")]
-    log_dir: PathBuf,
+    /// 会话日志目录（按 sessionId 存储为 .jsonl 文件；默认不写日志）
+    #[arg(long)]
+    log_dir: Option<PathBuf>,
 
     /// 关闭模型思考过程展示（仍可使用工具）
     #[arg(long)]
@@ -51,7 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_key = std::env::var("DEEPSEEK_API_KEY")
         .map_err(|_| "DEEPSEEK_API_KEY environment variable is not set")?;
 
-    let session_log = SessionLogger::new(&cli.log_dir)?;
+    let session_log = cli.log_dir.as_ref().map(SessionLogger::new).transpose()?;
 
     let root = workspace::workspace_root(cli.dir);
     let context = workspace::build_context(&root);
@@ -61,17 +65,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "https://api.deepseek.com/chat/completions".to_string(),
     )?;
 
-    if let Some(proxy) = std::env::var("HTTPS_PROXY")
-        .or_else(|_| std::env::var("https_proxy"))
-        .ok()
-    {
+    if let Ok(proxy) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
         eprintln!("Using proxy: {proxy}");
     }
+    if let Some(log) = &session_log {
+        eprintln!("Session log: {}", log.log_path().display());
+    }
 
-    let mut tools = ToolRegistry::new();
-    tools.register(ReadTool);
-    tools.register(BashTool::new(root.clone()));
-    tools.register(EditTool::new(root.clone()));
+    let tools = workspace_tool_registry(root.clone());
 
     let system_prompt = format!(
         "You are a helpful coding assistant with access to the local workspace.\n\n\
@@ -100,13 +101,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut client,
         &mut messages,
         &tools,
-        &session_log,
+        session_log.as_ref(),
         &mut stats,
         &root,
         cli.expand_tools,
     )
     .await;
-    let _ = session_log.session_end();
+    if let Some(log) = &session_log {
+        let _ = log.session_end();
+    }
     run_result
 }
 
@@ -114,7 +117,7 @@ async fn run_repl(
     client: &mut DeepSeek,
     messages: &mut Vec<ChatMessage>,
     tools: &ToolRegistry,
-    session_log: &SessionLogger,
+    session_log: Option<&SessionLogger>,
     stats: &mut SessionStats,
     workspace: &std::path::Path,
     expand_tools: bool,
@@ -148,7 +151,9 @@ async fn run_repl(
             }
         }
 
-        session_log.user_message(&input_text)?;
+        if let Some(log) = session_log {
+            log.user_message(&input_text)?;
+        }
         messages.push(ChatMessage::user(&input_text));
         stats.set_message_count(messages.len());
         stats.begin_turn();
@@ -162,12 +167,14 @@ async fn run_repl(
         let chat = client.chat_with_tools(
             messages,
             tools,
-            stats.thinking,
-            stats.reasoning_effort,
-            Some(session_log),
-            stats,
-            &cancel,
-            Some(&|event: AgentEvent| TerminalSession::emit(&event)),
+            ChatToolOptions {
+                thinking: stats.thinking,
+                reasoning_effort: stats.reasoning_effort,
+                session_log,
+                stats,
+                cancel: &cancel,
+                on_event: Some(&|event: AgentEvent| TerminalSession::emit(&event)),
+            },
         );
 
         match tokio::select! {
@@ -181,12 +188,16 @@ async fn run_repl(
             Err(ChatError::Interrupted) => {
                 messages.truncate(turn_start);
                 stats.set_message_count(messages.len());
-                session_log.error("interrupted by user")?;
+                if let Some(log) = session_log {
+                    log.error("interrupted by user")?;
+                }
                 eprintln!("\n\x1b[38;5;245m[interrupted]\x1b[0m\n");
             }
             Err(e) => {
                 let err_msg = e.to_string();
-                session_log.error(&err_msg)?;
+                if let Some(log) = session_log {
+                    log.error(&err_msg)?;
+                }
                 eprintln!("\n\x1b[1;31mx {err_msg}\x1b[0m\n");
                 messages.pop();
                 stats.set_message_count(messages.len());

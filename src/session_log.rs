@@ -72,10 +72,6 @@ impl SessionLogger {
         Ok(logger)
     }
 
-    pub fn session_id(&self) -> &str {
-        &self.session_id
-    }
-
     pub fn log_path(&self) -> &Path {
         &self.log_path
     }
@@ -199,6 +195,7 @@ impl SessionLogger {
 }
 
 /// 日志单行展示：优先格式化 JSON，过长内容截断
+#[cfg(test)]
 fn summarize_for_log(arguments: &str) -> String {
     const MAX_CHARS: usize = 512;
 
@@ -229,7 +226,9 @@ mod tests {
         logger
             .tool_input("read", "call_1", r#"{"path":"a.txt"}"#)
             .unwrap();
-        logger.tool_output("read", "call_1", "file content").unwrap();
+        logger
+            .tool_output("read", "call_1", "file content")
+            .unwrap();
         logger.llm_output(Some("done"), None).unwrap();
 
         let content = fs::read_to_string(logger.log_path()).unwrap();
